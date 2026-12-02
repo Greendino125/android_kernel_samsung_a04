@@ -87,37 +87,57 @@ jobs:
           test -f "$RTL_DIR/Kconfig"
           test -f "$RTL_DIR/Makefile"
 
+          # Read exact Kconfig symbol name (e.g. 88XXAU or RTL88XXAU)
+          RTL_SYM=$(awk '/^[[:space:]]*config[[:space:]]+/{print $2; exit}' "$RTL_DIR/Kconfig")
+          test -n "$RTL_SYM"
+          echo "Detected Kconfig symbol: CONFIG_${RTL_SYM}"
+          echo "RTL_CONFIG_SYM=${RTL_SYM}" >> "$GITHUB_ENV"
+          echo "RTL_DIR=${RTL_DIR}" >> "$GITHUB_ENV"
+
           # Configure driver Makefile for ARM64 RTL8821AU monitor mode
           sed -i 's/^CONFIG_PLATFORM_I386_PC\s*=.*/CONFIG_PLATFORM_I386_PC = n/' "$RTL_DIR/Makefile"
           sed -i 's/^CONFIG_RTL8821A\s*=.*/CONFIG_RTL8821A = y/' "$RTL_DIR/Makefile"
           sed -i 's/^CONFIG_WIFI_MONITOR\s*=.*/CONFIG_WIFI_MONITOR = y/' "$RTL_DIR/Makefile"
           sed -i 's/^CONFIG_POWER_SAVING\s*=.*/CONFIG_POWER_SAVING = n/' "$RTL_DIR/Makefile"
           sed -i 's/^CONFIG_RTW_DEBUG\s*=.*/CONFIG_RTW_DEBUG = n/' "$RTL_DIR/Makefile"
-          sed -i '1i ccflags-y += -DCONFIG_LITTLE_ENDIAN -Wno-error' "$RTL_DIR/Makefile"
+          if ! grep -q "CONFIG_LITTLE_ENDIAN" "$RTL_DIR/Makefile"; then
+            sed -i '1i ccflags-y += -DCONFIG_LITTLE_ENDIAN' "$RTL_DIR/Makefile"
+          fi
 
           # Confirm TP-Link Archer T2U Plus USB ID (2357:0120) is present
           grep -n "0x2357" "$RTL_DIR/os_dep/linux/usb_intf.c" | grep "0x0120"
 
-          # Wire Kconfig and Makefile safely into Samsung's wireless tree
-          python3 - "$RTL_DIR" <<'PY'
+          # Wire Kconfig and Makefile ONLY if not already wired anywhere under drivers/net/wireless
+          python3 - "$RTL_DIR" "$RTL_SYM" <<'PY'
           import pathlib, sys
+
           rtl_dir = sys.argv[1]
-          rel_dir = rtl_dir.removeprefix("drivers/net/wireless/") + "/"
-
-          kconf = pathlib.Path("drivers/net/wireless/Kconfig")
-          text = kconf.read_text()
+          rtl_sym = sys.argv[2]
+          wireless = pathlib.Path("drivers/net/wireless")
           inc = f'source "{rtl_dir}/Kconfig"'
-          if inc not in text:
-              lines = text.splitlines()
-              idx = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip() == "endif"), len(lines))
-              lines.insert(idx, inc)
-              kconf.write_text("\n".join(lines) + "\n")
 
-          kmake = pathlib.Path("drivers/net/wireless/Makefile")
-          mtext = kmake.read_text()
-          obj = f"obj-$(CONFIG_88XXAU) += {rel_dir}"
-          if "CONFIG_88XXAU" not in mtext:
-              kmake.write_text(mtext.rstrip() + "\n" + obj + "\n")
+          kconf_files = list(wireless.glob("Kconfig")) + list(wireless.glob("*/Kconfig"))
+          already_sourced = any(f"{rtl_dir}/Kconfig" in p.read_text(errors="ignore") for p in kconf_files)
+          if not already_sourced:
+              target_kconf = wireless / "Kconfig"
+              lines = target_kconf.read_text().splitlines()
+              idx = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip().startswith("endif")), len(lines))
+              lines.insert(idx, inc)
+              target_kconf.write_text("\n".join(lines) + "\n")
+              print(f"Added {inc} to {target_kconf}")
+          else:
+              print("Kconfig already sources rtl88xxau; skipping duplicate insert.")
+
+          make_files = list(wireless.glob("Makefile")) + list(wireless.glob("*/Makefile"))
+          already_made = any(f"CONFIG_{rtl_sym}" in p.read_text(errors="ignore") for p in make_files)
+          if not already_made:
+              target_make = wireless / "Makefile"
+              rel_dir = rtl_dir.removeprefix("drivers/net/wireless/") + "/"
+              obj = f"obj-$(CONFIG_{rtl_sym}) += {rel_dir}"
+              target_make.write_text(target_make.read_text().rstrip() + "\n" + obj + "\n")
+              print(f"Added {obj} to {target_make}")
+          else:
+              print("Makefile already references rtl88xxau; skipping duplicate insert.")
           PY
 
       - name: Enable A04 NetHunter and wireless flags
@@ -125,12 +145,18 @@ jobs:
           set -e
           defconfig=arch/arm64/configs/touchdirt-a04_defconfig
           test -f "$defconfig"
-          cat >> "$defconfig" <<'EOF'
+          cat >> "$defconfig" <<EOF
 
           CONFIG_SYSVIPC=y
           CONFIG_MODULES=y
           CONFIG_MODULE_UNLOAD=y
           CONFIG_MODVERSIONS=y
+          CONFIG_NETDEVICES=y
+          CONFIG_WIRELESS=y
+          CONFIG_WLAN=y
+          CONFIG_WLAN_VENDOR_ATH=y
+          CONFIG_WLAN_VENDOR_RALINK=y
+          CONFIG_WLAN_VENDOR_REALTEK=y
           CONFIG_CFG80211=y
           CONFIG_CFG80211_WEXT=y
           CONFIG_MAC80211=y
@@ -140,11 +166,40 @@ jobs:
           CONFIG_USB_EHCI_HCD=y
           CONFIG_USB_XHCI_HCD=y
           CONFIG_USB_ACM=y
-          CONFIG_88XXAU=y
+          CONFIG_${RTL_CONFIG_SYM}=y
+          CONFIG_ATH_COMMON=y
+          CONFIG_ATH9K_HW=y
+          CONFIG_ATH9K_COMMON=y
           CONFIG_ATH9K_HTC=y
+          CONFIG_RT2X00=y
           CONFIG_RT2800USB=y
           CONFIG_IKHEADERS=n
           EOF
+
+      - name: Neutralize standalone -Werror flags safely
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          changed = 0
+          for name in ("Makefile", "Kbuild"):
+              for p in pathlib.Path(".").rglob(name):
+                  if ".git" in p.parts or "nethunter-builder" in p.parts or "out" in p.parts:
+                      continue
+                  try:
+                      s = p.read_text(errors="ignore")
+                  except Exception:
+                      continue
+                  # Replace ONLY standalone -Werror (never -Werror=... or -Werror-...)
+                  s2 = re.sub(r'(?<![\w-])\-Werror(?![\w=-])', '-Wno-error', s)
+                  # Inside drivers/ only, downgrade -Werror=<flag> to -Wno-error=<flag>
+                  if p.parts and p.parts[0] == "drivers":
+                      s2 = re.sub(r'(?<![\w-])\-Werror=([\w-]+)', r'-Wno-error=\1', s2)
+                  if s2 != s:
+                      p.write_text(s2)
+                      changed += 1
+          print(f"Safely updated {changed} Makefile/Kbuild files.")
+          PY
 
       - name: Build ARM64 kernel
         env:
@@ -153,21 +208,29 @@ jobs:
           set -e
           mkdir -p out
           sudo ln -sf /usr/bin/ld.lld-14 /usr/bin/ld.lld
-          find . -name "Makefile" -exec sed -i 's/-Werror\b//g' {} +
           export CLANG_TRIPLE=aarch64-linux-gnu-
           export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
           make O=out ARCH=arm64 touchdirt-a04_defconfig
+
+          echo "=== Verifying resolved .config flags before compile ==="
+          grep -E "^CONFIG_(SYSVIPC|MAC80211|CFG80211_WEXT|${RTL_CONFIG_SYM}|ATH9K_HTC|RT2800USB)=" out/.config
+          grep -q "^CONFIG_${RTL_CONFIG_SYM}=y$" out/.config
+          grep -q "^CONFIG_MAC80211=y$" out/.config
+
           make O=out ARCH=arm64 \
             -j"$(nproc)" \
             CC=clang-14 \
             CLANG_TRIPLE="$CLANG_TRIPLE" \
             CROSS_COMPILE="$CROSS_COMPILE" \
-            KCFLAGS="-w"
+            CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32" \
+            KCFLAGS="-Wno-error -w"
 
       - name: Verify build artifacts and configuration
         run: |
           set -e
-          grep -E '^CONFIG_(MAC80211|CFG80211_WEXT|88XXAU|ATH9K_HTC|RT2800USB)=' out/.config
+          grep -E "^CONFIG_(MAC80211|CFG80211_WEXT|${RTL_CONFIG_SYM}|ATH9K_HTC|RT2800USB)=" out/.config
           test -f out/arch/arm64/boot/Image
           test -f out/arch/arm64/boot/Image.gz
           find out/drivers/net/wireless -type f -name 'usb_intf.o' -print | grep -i 88xxau
