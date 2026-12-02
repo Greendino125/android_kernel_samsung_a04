@@ -113,6 +113,7 @@ jobs:
         run: |
           set -e
           mkdir -p out
+          sudo ln -sf /usr/bin/ld.lld-14 /usr/bin/ld.lld
           export CLANG_TRIPLE=aarch64-linux-gnu-
           export CROSS_COMPILE=aarch64-linux-gnu-
           make O=out ARCH=arm64 touchdirt-a04_defconfig
