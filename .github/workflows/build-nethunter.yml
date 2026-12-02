@@ -1,0 +1,158 @@
+name: Build Samsung A04 NetHunter Kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout forked kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
+            device-tree-compiler lz4 cpio zip ccache python3 dwarves
+
+      - name: Fetch matching AOSP and ARM toolchains
+        run: |
+          mkdir -p toolchain/clang toolchain/gcc
+          curl -L --fail --retry 5 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android10-release/clang-r383902.tar.gz" \
+            -o clang.tar.gz
+          tar -xf clang.tar.gz -C toolchain/clang
+          curl -L --fail --retry 5 \
+            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/heads/android10-release.tar.gz" \
+            -o gcc-aarch64.tar.gz
+          tar -xf gcc-aarch64.tar.gz -C toolchain/gcc
+          curl -L --fail --retry 5 \
+            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9/+archive/refs/heads/android10-release.tar.gz" \
+            -o gcc-arm.tar.gz
+          tar -xf gcc-arm.tar.gz -C toolchain/gcc
+
+      - name: Clone NetHunter patch sources
+        run: |
+          git clone --depth=1 https://gitlab.com/kalilinux/nethunter/build-scripts/kali-nethunter-kernel-builder.git nethunter-builder
+          git clone --depth=1 --branch v5.6.4.2 https://github.com/aircrack-ng/rtl8812au.git rtl88xxau-src
+
+      - name: Apply 4.19 mac80211 injection patch
+        run: |
+          set -e
+          patch_count=0
+          while IFS= read -r -d '' patch_file; do
+            echo "Trying NetHunter patch: $patch_file"
+            if git apply --check --whitespace=nowarn "$patch_file" >/dev/null 2>&1; then
+              git apply --whitespace=nowarn "$patch_file"
+              patch_count=$((patch_count + 1))
+              break
+            fi
+          done < <(find nethunter-builder -type f -name '*.patch' -print0)
+          if [ "$patch_count" -eq 0 ]; then
+            echo "No applicable NetHunter patch found"
+            exit 1
+          fi
+          if find . -type f -name '*.rej' | grep -q .; then
+            echo "Patch rejection files detected"
+            find . -type f -name '*.rej' -print
+            exit 1
+          fi
+
+      - name: Integrate rtl88xxau driver
+        run: |
+          set -e
+          mkdir -p drivers/net/wireless/realtek/rtl88xxau
+          cp -a rtl88xxau-src/. drivers/net/wireless/realtek/rtl88xxau/
+          grep -R "0x2357" -n rtl88xxau-src | grep "0x0120" >/dev/null
+          cat > drivers/net/wireless/realtek/rtl88xxau/Kconfig <<'EOF'
+          config 88XXAU
+                  tristate "Realtek 88XXAU USB WiFi"
+                  depends on USB
+                  select CFG80211
+                  help
+                    RTL8812AU/RTL8821AU USB WiFi driver.
+          EOF
+          cat > drivers/net/wireless/realtek/rtl88xxau/Makefile <<'EOF'
+          obj-$(CONFIG_88XXAU) += rtl88xxau.o
+          rtl88xxau-y += core/rtw_xmit.o core/rtw_recv.o core/rtw_pwrctrl.o \
+                         core/rtw_mlme.o core/rtw_mlme_ext.o core/rtw_wlan_util.o \
+                         core/rtw_vht.o core/rtw_security.o core/rtw_efuse.o \
+                         core/rtw_debug.o core/rtw_io.o core/rtw_sreset.o
+          EOF
+          printf '\nsource "drivers/net/wireless/realtek/rtl88xxau/Kconfig"\n' >> drivers/net/wireless/realtek/Kconfig
+          printf '\nobj-$(CONFIG_88XXAU) += rtl88xxau/\n' >> drivers/net/wireless/realtek/Makefile
+
+      - name: Enable A04 NetHunter and wireless flags
+        run: |
+          set -e
+          defconfig=arch/arm64/configs/touchdirt-a04_defconfig
+          test -f "$defconfig"
+          cat >> "$defconfig" <<'EOF'
+
+          CONFIG_SYSVIPC=y
+          CONFIG_MODULES=y
+          CONFIG_MODULE_UNLOAD=y
+          CONFIG_MODVERSIONS=y
+          CONFIG_CFG80211=y
+          CONFIG_CFG80211_WEXT=y
+          CONFIG_MAC80211=y
+          CONFIG_MAC80211_MESH=y
+          CONFIG_USB=y
+          CONFIG_USB_SUPPORT=y
+          CONFIG_USB_EHCI_HCD=y
+          CONFIG_USB_XHCI_HCD=y
+          CONFIG_USB_ACM=y
+          CONFIG_88XXAU=y
+          CONFIG_RTL8821A=y
+          CONFIG_WIFI_MONITOR=y
+          CONFIG_POWER_SAVING=n
+          CONFIG_RTW_DEBUG=n
+          CONFIG_ATH9K_HTC=y
+          CONFIG_RT2800USB=y
+          EOF
+
+      - name: Build ARM64 kernel
+        env:
+          ARCH: arm64
+        run: |
+          set -e
+          mkdir -p out
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CROSS_COMPILE=$(pwd)/toolchain/gcc/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel-
+          export LLVM=$(pwd)/toolchain/clang/bin/
+          make O=out ARCH=arm64 touchdirt-a04_defconfig
+          make O=out ARCH=arm64 \
+            -j"$(nproc)" \
+            CC="$LLVM/clang" \
+            CLANG_TRIPLE="$CLANG_TRIPLE" \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            KCFLAGS="-Wno-error"
+
+      - name: Verify build artifacts and configuration
+        run: |
+          set -e
+          grep -E '^CONFIG_(MAC80211|CFG80211_WEXT|88XXAU|ATH9K_HTC|RT2800USB|RTL8821A|WIFI_MONITOR)=' out/.config
+          test -f out/arch/arm64/boot/Image
+          test -f out/arch/arm64/boot/Image.gz
+          find out/drivers/net/wireless -type f -name 'usb_intf.o' -print | grep rtl88xxau
+          grep -R "2357.*0120" -n drivers/net/wireless/realtek/rtl88xxau/usb_intf.c
+          cp out/.config a04-nethunter.config
+          cp out/arch/arm64/boot/Image .
+          cp out/arch/arm64/boot/Image.gz .
+          if [ -f out/arch/arm64/boot/Image.gz-dtb ]; then cp out/arch/arm64/boot/Image.gz-dtb .; fi
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: a04-nethunter-kernel
+          path: |
+            Image
+            Image.gz
+            Image.gz-dtb
+            a04-nethunter.config
+          if-no-files-found: error
