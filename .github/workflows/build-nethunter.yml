@@ -58,18 +58,52 @@ jobs:
           set -e
           rtl_patch=$(find nethunter-builder/patches/4.19 -type f -iname '*88xxau*.patch' | head -n 1)
           test -n "$rtl_patch"
-          echo "Applying NetHunter rtl88xxau patch: $rtl_patch"
-          patch -p1 --forward < "$rtl_patch"
+          echo "Extracting NetHunter rtl88xxau driver files from: $rtl_patch"
+
+          # Create all new rtl88xxau driver files; tolerate offset mismatch only in Samsung's top-level Kconfig/Makefile
+          patch -p1 --forward < "$rtl_patch" || true
+          rm -f drivers/net/wireless/*.rej drivers/net/wireless/realtek/*.rej
+
+          # Fail if any other file was rejected or if driver Kconfig/Makefile failed to create
           if find . -type f -name '*.rej' | grep -q .; then
-            echo "rtl88xxau patch rejection files detected"
+            echo "Unexpected patch rejections detected:"
             find . -type f -name '*.rej' -print
             exit 1
           fi
+          test -f drivers/net/wireless/realtek/rtl88xxau/Kconfig
+          test -f drivers/net/wireless/realtek/rtl88xxau/Makefile
+
+          # Configure driver Makefile for ARM64 RTL8821AU monitor mode
           sed -i 's/^CONFIG_RTL8821A\s*=.*/CONFIG_RTL8821A = y/' drivers/net/wireless/realtek/rtl88xxau/Makefile
           sed -i 's/^CONFIG_WIFI_MONITOR\s*=.*/CONFIG_WIFI_MONITOR = y/' drivers/net/wireless/realtek/rtl88xxau/Makefile
           sed -i 's/^CONFIG_POWER_SAVING\s*=.*/CONFIG_POWER_SAVING = n/' drivers/net/wireless/realtek/rtl88xxau/Makefile
           sed -i 's/^CONFIG_RTW_DEBUG\s*=.*/CONFIG_RTW_DEBUG = n/' drivers/net/wireless/realtek/rtl88xxau/Makefile
+
+          # Confirm TP-Link Archer T2U Plus USB ID (2357:0120) is present
           grep -n "0x2357" drivers/net/wireless/realtek/rtl88xxau/os_dep/linux/usb_intf.c | grep "0x0120"
+
+          # Wire Kconfig and Makefile directly into Samsung's wireless tree
+          if [ -f drivers/net/wireless/realtek/Kconfig ]; then
+            KCONF="drivers/net/wireless/realtek/Kconfig"
+            KMAKE="drivers/net/wireless/realtek/Makefile"
+            SUBDIR="rtl88xxau/"
+          else
+            KCONF="drivers/net/wireless/Kconfig"
+            KMAKE="drivers/net/wireless/Makefile"
+            SUBDIR="realtek/rtl88xxau/"
+          fi
+
+          if ! grep -q "rtl88xxau/Kconfig" "$KCONF"; then
+            if tail -n 1 "$KCONF" | grep -q "^endif"; then
+              sed -i '$i source "drivers/net/wireless/realtek/rtl88xxau/Kconfig"' "$KCONF"
+            else
+              printf '\nsource "drivers/net/wireless/realtek/rtl88xxau/Kconfig"\n' >> "$KCONF"
+            fi
+          fi
+
+          if ! grep -q "CONFIG_88XXAU" "$KMAKE"; then
+            printf '\nobj-$(CONFIG_88XXAU) += %s\n' "$SUBDIR" >> "$KMAKE"
+          fi
 
       - name: Enable A04 NetHunter and wireless flags
         run: |
