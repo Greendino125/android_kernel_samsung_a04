@@ -42,7 +42,7 @@ jobs:
               patch_count=$((patch_count + 1))
               break
             fi
-          done < <(find nethunter-builder/patches/4.19 -type f \(-iname '*mac80211*.patch' -o -iname '*injection*.patch'\) -print0)
+          done < <(find nethunter-builder/patches/4.19 -type f \( -iname '*mac80211*.patch' -o -iname '*injection*.patch' \) -print0)
           if [ "$patch_count" -eq 0 ]; then
             echo "No applicable 4.19 mac80211 injection patch found"
             exit 1
