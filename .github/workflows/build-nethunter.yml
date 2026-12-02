@@ -18,23 +18,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
-            device-tree-compiler lz4 cpio zip ccache python3 dwarves
+            device-tree-compiler lz4 cpio zip ccache python3 dwarves \
+            clang-14 lld-14 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
       - name: Fetch matching AOSP and ARM toolchains
         run: |
-          mkdir -p toolchain/clang toolchain/gcc
-          curl -L --fail --retry 5 \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android10-release/clang-r383902.tar.gz" \
-            -o clang.tar.gz
-          tar -xf clang.tar.gz -C toolchain/clang
-          curl -L --fail --retry 5 \
-            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/heads/android10-release.tar.gz" \
-            -o gcc-aarch64.tar.gz
-          tar -xf gcc-aarch64.tar.gz -C toolchain/gcc
-          curl -L --fail --retry 5 \
-            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9/+archive/refs/heads/android10-release.tar.gz" \
-            -o gcc-arm.tar.gz
-          tar -xf gcc-arm.tar.gz -C toolchain/gcc
+          clang-14 --version
+          aarch64-linux-gnu-gcc --version
+          arm-linux-gnueabi-gcc --version
 
       - name: Clone NetHunter patch sources
         run: |
@@ -123,12 +114,11 @@ jobs:
           set -e
           mkdir -p out
           export CLANG_TRIPLE=aarch64-linux-gnu-
-          export CROSS_COMPILE=$(pwd)/toolchain/gcc/aarch64-linux-android-4.9/bin/aarch64-linux-androidkernel-
-          export LLVM=$(pwd)/toolchain/clang/bin/
+          export CROSS_COMPILE=aarch64-linux-gnu-
           make O=out ARCH=arm64 touchdirt-a04_defconfig
           make O=out ARCH=arm64 \
             -j"$(nproc)" \
-            CC="$LLVM/clang" \
+            CC=clang-14 \
             CLANG_TRIPLE="$CLANG_TRIPLE" \
             CROSS_COMPILE="$CROSS_COMPILE" \
             KCFLAGS="-Wno-error"
