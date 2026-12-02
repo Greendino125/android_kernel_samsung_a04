@@ -123,7 +123,7 @@ jobs:
             CC=clang-14 \
             CLANG_TRIPLE="$CLANG_TRIPLE" \
             CROSS_COMPILE="$CROSS_COMPILE" \
-            KCFLAGS="-Wno-error"
+            KCFLAGS="-Wno-error -Wno-unused-but-set-variable -Wno-unused-variable -Wno-format-security"
 
       - name: Verify build artifacts and configuration
         run: |
