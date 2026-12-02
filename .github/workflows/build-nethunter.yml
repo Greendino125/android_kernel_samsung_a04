@@ -106,6 +106,7 @@ jobs:
           CONFIG_ATH9K_HTC=y
           CONFIG_RT2800USB=y
           CONFIG_IKHEADERS=n
+          CONFIG_TOUCHSCREEN_ILI9882Q=n
           EOF
 
       - name: Build ARM64 kernel
