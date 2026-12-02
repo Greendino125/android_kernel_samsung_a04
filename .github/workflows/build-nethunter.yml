@@ -42,7 +42,7 @@ jobs:
               patch_count=$((patch_count + 1))
               break
             fi
-          done < <(find nethunter-builder/patches/4.19 -type f \( -iname '*mac80211*.patch' -o -iname '*injection*.patch' \) -print0)
+          done < <(find nethunter-builder/patches/4.19 -type f \(-iname '*mac80211*.patch' -o -iname '*injection*.patch'\) -print0)
           if [ "$patch_count" -eq 0 ]; then
             echo "No applicable 4.19 mac80211 injection patch found"
             exit 1
@@ -57,53 +57,68 @@ jobs:
         run: |
           set -e
           rtl_patch=$(find nethunter-builder/patches/4.19 -type f -iname '*88xxau*.patch' | head -n 1)
-          test -n "$rtl_patch"
-          echo "Extracting NetHunter rtl88xxau driver files from: $rtl_patch"
+          if [ -z "$rtl_patch" ]; then
+            rtl_patch=$(find nethunter-builder/patches -type f -iname '*88xxau*.patch' | head -n 1)
+          fi
+          echo "Found rtl88xxau patch: ${rtl_patch:-none}"
 
-          # Create all new rtl88xxau driver files; tolerate offset mismatch only in Samsung's top-level Kconfig/Makefile
-          patch -p1 --forward < "$rtl_patch" || true
-          rm -f drivers/net/wireless/*.rej drivers/net/wireless/realtek/*.rej
+          if [ -n "$rtl_patch" ]; then
+            patch -p1 --forward < "$rtl_patch" || true
+            rm -f drivers/net/wireless/*.rej drivers/net/wireless/realtek/*.rej
+          fi
 
-          # Fail if any other file was rejected or if driver Kconfig/Makefile failed to create
           if find . -type f -name '*.rej' | grep -q .; then
             echo "Unexpected patch rejections detected:"
             find . -type f -name '*.rej' -print
             exit 1
           fi
-          test -f drivers/net/wireless/realtek/rtl88xxau/Kconfig
-          test -f drivers/net/wireless/realtek/rtl88xxau/Makefile
+
+          RTL_DIR=$(find drivers/net/wireless -maxdepth 3 -type d -iname '*88xxau*' | head -n 1)
+          if [ -z "$RTL_DIR" ]; then
+            echo "Patch did not create rtl88xxau directory; cloning v5.6.4.2 directly..."
+            RTL_DIR="drivers/net/wireless/realtek/rtl88xxau"
+            git clone --depth=1 --branch v5.6.4.2 https://github.com/aircrack-ng/rtl8812au.git "$RTL_DIR"
+            rm -rf "$RTL_DIR/.git"
+            sed -i 's/CONFIG_RTL8812AU/CONFIG_88XXAU/g' "$RTL_DIR/Makefile"
+            sed -i 's/config RTL8812AU/config 88XXAU/g' "$RTL_DIR/Kconfig"
+          fi
+
+          echo "Using rtl88xxau directory: $RTL_DIR"
+          test -f "$RTL_DIR/Kconfig"
+          test -f "$RTL_DIR/Makefile"
 
           # Configure driver Makefile for ARM64 RTL8821AU monitor mode
-          sed -i 's/^CONFIG_RTL8821A\s*=.*/CONFIG_RTL8821A = y/' drivers/net/wireless/realtek/rtl88xxau/Makefile
-          sed -i 's/^CONFIG_WIFI_MONITOR\s*=.*/CONFIG_WIFI_MONITOR = y/' drivers/net/wireless/realtek/rtl88xxau/Makefile
-          sed -i 's/^CONFIG_POWER_SAVING\s*=.*/CONFIG_POWER_SAVING = n/' drivers/net/wireless/realtek/rtl88xxau/Makefile
-          sed -i 's/^CONFIG_RTW_DEBUG\s*=.*/CONFIG_RTW_DEBUG = n/' drivers/net/wireless/realtek/rtl88xxau/Makefile
+          sed -i 's/^CONFIG_PLATFORM_I386_PC\s*=.*/CONFIG_PLATFORM_I386_PC = n/' "$RTL_DIR/Makefile"
+          sed -i 's/^CONFIG_RTL8821A\s*=.*/CONFIG_RTL8821A = y/' "$RTL_DIR/Makefile"
+          sed -i 's/^CONFIG_WIFI_MONITOR\s*=.*/CONFIG_WIFI_MONITOR = y/' "$RTL_DIR/Makefile"
+          sed -i 's/^CONFIG_POWER_SAVING\s*=.*/CONFIG_POWER_SAVING = n/' "$RTL_DIR/Makefile"
+          sed -i 's/^CONFIG_RTW_DEBUG\s*=.*/CONFIG_RTW_DEBUG = n/' "$RTL_DIR/Makefile"
+          sed -i '1i ccflags-y += -DCONFIG_LITTLE_ENDIAN -Wno-error' "$RTL_DIR/Makefile"
 
           # Confirm TP-Link Archer T2U Plus USB ID (2357:0120) is present
-          grep -n "0x2357" drivers/net/wireless/realtek/rtl88xxau/os_dep/linux/usb_intf.c | grep "0x0120"
+          grep -n "0x2357" "$RTL_DIR/os_dep/linux/usb_intf.c" | grep "0x0120"
 
-          # Wire Kconfig and Makefile directly into Samsung's wireless tree
-          if [ -f drivers/net/wireless/realtek/Kconfig ]; then
-            KCONF="drivers/net/wireless/realtek/Kconfig"
-            KMAKE="drivers/net/wireless/realtek/Makefile"
-            SUBDIR="rtl88xxau/"
-          else
-            KCONF="drivers/net/wireless/Kconfig"
-            KMAKE="drivers/net/wireless/Makefile"
-            SUBDIR="realtek/rtl88xxau/"
-          fi
+          # Wire Kconfig and Makefile safely into Samsung's wireless tree
+          python3 - "$RTL_DIR" <<'PY'
+          import pathlib, sys
+          rtl_dir = sys.argv[1]
+          rel_dir = rtl_dir.removeprefix("drivers/net/wireless/") + "/"
 
-          if ! grep -q "rtl88xxau/Kconfig" "$KCONF"; then
-            if tail -n 1 "$KCONF" | grep -q "^endif"; then
-              sed -i '$i source "drivers/net/wireless/realtek/rtl88xxau/Kconfig"' "$KCONF"
-            else
-              printf '\nsource "drivers/net/wireless/realtek/rtl88xxau/Kconfig"\n' >> "$KCONF"
-            fi
-          fi
+          kconf = pathlib.Path("drivers/net/wireless/Kconfig")
+          text = kconf.read_text()
+          inc = f'source "{rtl_dir}/Kconfig"'
+          if inc not in text:
+              lines = text.splitlines()
+              idx = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip() == "endif"), len(lines))
+              lines.insert(idx, inc)
+              kconf.write_text("\n".join(lines) + "\n")
 
-          if ! grep -q "CONFIG_88XXAU" "$KMAKE"; then
-            printf '\nobj-$(CONFIG_88XXAU) += %s\n' "$SUBDIR" >> "$KMAKE"
-          fi
+          kmake = pathlib.Path("drivers/net/wireless/Makefile")
+          mtext = kmake.read_text()
+          obj = f"obj-$(CONFIG_88XXAU) += {rel_dir}"
+          if "CONFIG_88XXAU" not in mtext:
+              kmake.write_text(mtext.rstrip() + "\n" + obj + "\n")
+          PY
 
       - name: Enable A04 NetHunter and wireless flags
         run: |
@@ -155,7 +170,7 @@ jobs:
           grep -E '^CONFIG_(MAC80211|CFG80211_WEXT|88XXAU|ATH9K_HTC|RT2800USB)=' out/.config
           test -f out/arch/arm64/boot/Image
           test -f out/arch/arm64/boot/Image.gz
-          find out/drivers/net/wireless -type f -name 'usb_intf.o' -print | grep rtl88xxau
+          find out/drivers/net/wireless -type f -name 'usb_intf.o' -print | grep -i 88xxau
           cp out/.config a04-nethunter.config
           cp out/arch/arm64/boot/Image .
           cp out/arch/arm64/boot/Image.gz .
